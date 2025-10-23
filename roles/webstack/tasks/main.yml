@@ -1,0 +1,66 @@
+# --- TLS: self-signed (default) ---
+- name: Install OpenSSL for cert generation
+  apt:
+    name: openssl
+    state: present
+
+- name: Create self-signed TLS directory
+  file:
+    path: "{{ tls_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Render OpenSSL config with SANs
+  template:
+    src: tls-openssl.cnf.j2
+    dest: "{{ tls_conf_path }}"
+    owner: root
+    group: root
+    mode: "0644"
+
+# Generate a 4096-bit RSA, SHA256, 825-day self-signed cert
+- name: Generate self-signed certificate (idempotent if files exist)
+  command: >
+    openssl req -x509 -nodes -newkey rsa:4096
+    -keyout {{ tls_key_path }}
+    -out {{ tls_cert_path }}
+    -days 825 -sha256
+    -subj "/CN={{ ansible_hostname }}"
+    -config {{ tls_conf_path }} -extensions v3_req
+  args:
+    creates: "{{ tls_cert_path }}"
+
+# Optional: generate DH params (slower once)
+- name: Generate DH parameters (optional hardening)
+  command: openssl dhparam -out {{ tls_dir }}/dhparam.pem 2048
+  args:
+    creates: "{{ tls_dir }}/dhparam.pem"
+
+- name: Enable Apache SSL module
+  command: a2enmod ssl
+  register: a2enmod_ssl
+  changed_when: "'already' not in a2enmod_ssl.stdout"
+  notify: Reload Apache
+
+# --- HTTPS vhost using self-signed certificate ---
+- name: Create HTTPS vhost
+  template:
+    src: vhost-ssl.conf.j2
+    dest: "/etc/apache2/sites-available/{{ site_name }}-ssl.conf"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload Apache
+
+# You can keep the port 80 vhost for local dev or redirect; simplest is disable it:
+- name: Disable default port-80 site
+  shell: a2dissite 000-default || true
+  args: { executable: /bin/bash }
+  notify: Reload Apache
+
+- name: Enable SSL site
+  shell: a2ensite {{ site_name }}-ssl
+  args: { executable: /bin/bash }
+  notify: Reload Apache

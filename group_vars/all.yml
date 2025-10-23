@@ -1,0 +1,40 @@
+site_name: example
+server_name: ""                     # empty -> no public DNS required
+server_aliases: []                  # keep empty for self-signed default
+doc_root: "/var/www/{{ site_name }}/public"
+
+# Self-signed TLS by default (no domain needed)
+enable_tls: true
+tls_mode: "selfsigned"              # selfsigned | letsencrypt (stick to selfsigned here)
+email_for_tls: "admin@localhost"    # unused for self-signed
+
+# Self-signed cert paths
+tls_dir: "/etc/ssl/selfsigned/{{ site_name }}"
+tls_key_path: "{{ tls_dir }}/privkey.pem"
+tls_cert_path: "{{ tls_dir }}/fullchain.pem"
+tls_conf_path: "{{ tls_dir }}/openssl.cnf"
+
+php_extensions:
+  - php-cli
+  - php-curl
+  - php-mbstring
+  - php-xml
+  - php-zip
+  - php-gd
+  - php-mysql
+
+fpm_pm: "dynamic"
+fpm_max_children: 10
+fpm_start_servers: 2
+fpm_min_spare_servers: 2
+fpm_max_spare_servers: 4
+fpm_slowlog_timeout: "5s"
+
+opcache_ini:
+  opcache.enable: "1"
+  opcache.enable_cli: "0"
+  opcache.memory_consumption: "128"
+  opcache.interned_strings_buffer: "16"
+  opcache.max_accelerated_files: "10000"
+  opcache.validate_timestamps: "1"
+  opcache.revalidate_freq: "2"

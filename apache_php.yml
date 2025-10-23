@@ -1,0 +1,360 @@
+---
+- name: Provision Apache + PHP-FPM (production-ready, SSL by default)
+  hosts: web
+  become: true
+
+  vars:
+    # ---- Customize these ----
+    site_name: main
+    server_name: "localhost"          # no public domain needed; use localhost by default
+    server_aliases: []                # keep empty for self-signed default
+    doc_root: "/var/www/html"         # << changed from /var/www/{{ site_name }}/public >>
+
+    # TLS (self-signed by default)
+    enable_tls: true
+    tls_dir: "/etc/ssl/selfsigned/{{ site_name }}"
+    tls_key_path: "{{ tls_dir }}/privkey.pem"
+    tls_cert_path: "{{ tls_dir }}/fullchain.pem"
+    tls_openssl_conf: "{{ tls_dir }}/openssl.cnf"
+
+    # PHP packages you want
+    php_extensions:
+      - php-cli
+      - php-curl
+      - php-mbstring
+      - php-xml
+      - php-zip
+      - php-gd
+      - php-mysql
+      - php-sqlite3
+
+    # FPM pool tuning
+    fpm_pm: "dynamic"
+    fpm_max_children: 10
+    fpm_start_servers: 2
+    fpm_min_spare_servers: 2
+    fpm_max_spare_servers: 4
+    fpm_slowlog_timeout: "5s"
+
+    # OPcache tuning
+    opcache_ini:
+      opcache.enable: "1"
+      opcache.enable_cli: "0"
+      opcache.memory_consumption: "128"
+      opcache.interned_strings_buffer: "16"
+      opcache.max_accelerated_files: "10000"
+      opcache.validate_timestamps: "1"
+      opcache.revalidate_freq: "2"
+
+  pre_tasks:
+    - name: Ensure APT cache is up to date
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+
+  tasks:
+    - name: Install Apache, PHP-FPM, and helpers
+      ansible.builtin.apt:
+        name:
+          - apache2
+          - php-fpm
+          - openssl
+        state: present
+
+    - name: Install PHP extensions
+      ansible.builtin.apt:
+        name: "{{ php_extensions }}"
+        state: present
+
+    - name: Detect installed PHP minor version (e.g., 8.3)
+      ansible.builtin.command: php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;'
+      register: phpver_cmd
+      changed_when: false
+
+    - name: Set php_version fact
+      ansible.builtin.set_fact:
+        php_version: "{{ phpver_cmd.stdout | default('8.3') }}"
+
+    # --- Apache modules: modern stack (event + proxy_fcgi + http2), no mod_php/prefork
+    - name: Disable mod_php if present
+      ansible.builtin.command: "a2dismod php{{ php_version }}"
+      register: a2dismod_php
+      failed_when: false
+      changed_when: "'Module php' in a2dismod_php.stdout"
+
+    - name: Disable mpm_prefork (if active)
+      ansible.builtin.command: a2dismod mpm_prefork
+      register: a2dismod_prefork
+      failed_when: false
+      changed_when: "'Module mpm_prefork' in a2dismod_prefork.stdout"
+
+    - name: Enable core Apache modules
+      ansible.builtin.shell: |
+        set -e
+        a2enmod mpm_event proxy proxy_fcgi setenvif
+        a2enmod http2 headers rewrite
+        a2enmod brotli || a2enmod deflate
+        a2enconf php{{ php_version }}-fpm
+      args: { executable: /bin/bash }
+      notify: Reload Apache
+
+    # --- SSL baseline (enabled by default)
+    - name: Enable SSL module
+      ansible.builtin.command: a2enmod ssl
+      register: a2enmod_ssl
+      changed_when: "'Enabling module ssl' in a2enmod_ssl.stdout"
+      notify: Reload Apache
+
+    - name: Remove stray plain 'Listen 443' lines (avoid duplicates)
+      ansible.builtin.replace:
+        path: /etc/apache2/ports.conf
+        regexp: '^\s*Listen\s+443\s*$'
+        replace: ''
+      notify: Reload Apache
+
+    - name: Ensure canonical SSL Listen block exists
+      ansible.builtin.blockinfile:
+        path: /etc/apache2/ports.conf
+        marker: "# {mark} ANSIBLE SSL BLOCK"
+        block: |
+          <IfModule ssl_module>
+                  Listen 443
+          </IfModule>
+      notify: Reload Apache
+
+    - name: Set global ServerName to silence FQDN warning
+      ansible.builtin.copy:
+        dest: /etc/apache2/conf-available/servername.conf
+        content: "ServerName {{ server_name | default('localhost') }}\n"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Enable servername.conf
+      ansible.builtin.command: a2enconf servername
+      register: a2enconf_servername
+      changed_when: "'Enabling conf servername' in a2enconf_servername.stdout"
+      notify: Reload Apache
+
+    # --- Tighten global Apache security defaults
+    - name: Harden Apache security.conf (ServerTokens/Signature)
+      ansible.builtin.lineinfile:
+        path: /etc/apache2/conf-available/security.conf
+        regexp: "{{ item.regexp }}"
+        line: "{{ item.line }}"
+        backrefs: true
+      loop:
+        - { regexp: '^\s*ServerTokens\s+.*', line: 'ServerTokens Prod' }
+        - { regexp: '^\s*ServerSignature\s+.*', line: 'ServerSignature Off' }
+      notify: Reload Apache
+
+    # --- Create web root at /var/www/html
+    - name: Create document root (/var/www/html)
+      ansible.builtin.file:
+        path: "{{ doc_root }}"
+        state: directory
+        owner: www-data
+        group: www-data
+        mode: "0755"
+        recurse: true
+
+    - name: Drop a basic index.php (remove later)
+      ansible.builtin.copy:
+        dest: "{{ doc_root }}/index.php"
+        owner: www-data
+        group: www-data
+        mode: "0644"
+        content: |
+          <?php phpinfo();
+
+    # --- Per-site FPM pool (isolation & logs)
+    - name: Create per-site PHP-FPM pool
+      ansible.builtin.copy:
+        dest: "/etc/php/{{ php_version }}/fpm/pool.d/{{ site_name }}.conf"
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [{{ site_name }}]
+          user = www-data
+          group = www-data
+          listen = /run/php/php{{ php_version }}-fpm-{{ site_name }}.sock
+          listen.owner = www-data
+          listen.group = www-data
+          pm = {{ fpm_pm }}
+          pm.max_children = {{ fpm_max_children }}
+          pm.start_servers = {{ fpm_start_servers }}
+          pm.min_spare_servers = {{ fpm_min_spare_servers }}
+          pm.max_spare_servers = {{ fpm_max_spare_servers }}
+          slowlog = /var/log/php{{ php_version }}-fpm-{{ site_name }}.slow.log
+          request_slowlog_timeout = {{ fpm_slowlog_timeout }}
+          php_admin_flag[log_errors] = on
+          php_admin_value[error_log] = /var/log/php{{ php_version }}-fpm-{{ site_name }}.error.log
+          php_admin_value[upload_max_filesize] = 32M
+          php_admin_value[post_max_size] = 32M
+          php_admin_value[memory_limit] = 256M
+      notify: Restart PHP-FPM
+
+    # --- OPcache for performance
+    - name: Ensure OPcache is configured for FPM
+      ansible.builtin.copy:
+        dest: "/etc/php/{{ php_version }}/fpm/conf.d/90-opcache.ini"
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          {% for k, v in opcache_ini.items() -%}
+          {{ k }}={{ v }}
+          {% endfor %}
+      notify: Restart PHP-FPM
+
+    # --- Self-signed certificate (default)
+    - name: Create TLS directory
+      ansible.builtin.file:
+        path: "{{ tls_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Write OpenSSL SAN config for self-signed cert
+      ansible.builtin.copy:
+        dest: "{{ tls_openssl_conf }}"
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [ req ]
+          default_bits       = 4096
+          distinguished_name = req_distinguished_name
+          req_extensions     = v3_req
+          prompt             = no
+          [ req_distinguished_name ]
+          C  = XX
+          ST = Local
+          L  = Local
+          O  = Local
+          OU = IT
+          CN = {{ server_name | default('localhost') }}
+          [ v3_req ]
+          subjectAltName = @alt_names
+          basicConstraints = CA:FALSE
+          keyUsage = digitalSignature, keyEncipherment
+          extendedKeyUsage = serverAuth
+          [ alt_names ]
+          DNS.1 = localhost
+          DNS.2 = {{ server_name | default('localhost') }}
+          DNS.3 = {{ ansible_hostname }}
+          # IP.1 = {{ ansible_default_ipv4.address | default('127.0.0.1') }}
+
+    - name: Generate self-signed certificate (idempotent)
+      ansible.builtin.command: >
+        openssl req -x509 -nodes -newkey rsa:4096
+        -keyout {{ tls_key_path }}
+        -out {{ tls_cert_path }}
+        -days 825 -sha256
+        -subj "/CN={{ server_name | default('localhost') }}"
+        -config {{ tls_openssl_conf }} -extensions v3_req
+      args:
+        creates: "{{ tls_cert_path }}"
+
+    # --- HTTPS vhost (primary) + HTTP redirect
+    - name: Create HTTPS vhost (port 443, default)
+      ansible.builtin.copy:
+        dest: "/etc/apache2/sites-available/{{ site_name }}-ssl.conf"
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          <IfModule mod_ssl.c>
+          <VirtualHost *:443>
+              ServerName {{ server_name | default('localhost') }}
+              {% for alias in server_aliases %}ServerAlias {{ alias }}
+              {% endfor %}
+              DocumentRoot {{ doc_root }}
+
+              Protocols h2 http/1.1
+
+              <Directory {{ doc_root }}>
+                  Options -Indexes +FollowSymLinks
+                  AllowOverride All
+                  Require all granted
+              </Directory>
+
+              <FilesMatch "\.php$">
+                  SetHandler "proxy:unix:/run/php/php{{ php_version }}-fpm-{{ site_name }}.sock|fcgi://localhost/"
+              </FilesMatch>
+
+              SSLEngine on
+              SSLCertificateFile      {{ tls_cert_path }}
+              SSLCertificateKeyFile   {{ tls_key_path }}
+              SSLOpenSSLConfCmd Curves X25519:secp384r1
+              SSLProtocol             all -SSLv3 -TLSv1 -TLSv1.1
+              SSLCipherSuite          TLSv1.2+HIGH:!aNULL:!MD5:!3DES
+              SSLHonorCipherOrder     off
+
+              Header always set X-Content-Type-Options "nosniff"
+              Header always set X-Frame-Options "SAMEORIGIN"
+              Header always set Referrer-Policy "strict-origin-when-cross-origin"
+
+              ErrorLog  ${APACHE_LOG_DIR}/{{ site_name }}_ssl_error.log
+              CustomLog ${APACHE_LOG_DIR}/{{ site_name }}_ssl_access.log combined
+          </VirtualHost>
+          </IfModule>
+
+    - name: Create HTTP → HTTPS redirect vhost (port 80)
+      ansible.builtin.copy:
+        dest: "/etc/apache2/sites-available/{{ site_name }}-redirect.conf"
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          <VirtualHost *:80>
+              ServerName {{ server_name | default('localhost') }}
+              {% for alias in server_aliases %}ServerAlias {{ alias }}
+              {% endfor %}
+              RewriteEngine On
+              RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [R=301,L]
+              ErrorLog  ${APACHE_LOG_DIR}/{{ site_name }}_error.log
+              CustomLog ${APACHE_LOG_DIR}/{{ site_name }}_access.log combined
+          </VirtualHost>
+
+    - name: Enable SSL site and redirect; disable default
+      ansible.builtin.shell: |
+        set -e
+        a2ensite {{ site_name }}-ssl
+        a2ensite {{ site_name }}-redirect
+        a2dissite 000-default || true
+      args: { executable: /bin/bash }
+      notify: Reload Apache
+
+    # --- Validate config BEFORE applying handler (fail fast with clear error)
+    - name: Validate Apache config before reload
+      ansible.builtin.command: apache2ctl configtest
+      register: apache_cfgtest
+      changed_when: false
+      failed_when: apache_cfgtest.rc != 0
+
+    - name: Apply pending handler actions now (reload)
+      ansible.builtin.meta: flush_handlers
+
+    # --- Sanity checks
+    - name: Ensure services are enabled & running
+      ansible.builtin.service:
+        name: "{{ item }}"
+        state: started
+        enabled: true
+      loop:
+        - apache2
+        - "php{{ php_version }}-fpm"
+
+  handlers:
+    - name: Reload Apache
+      ansible.builtin.service:
+        name: apache2
+        state: reloaded
+
+    - name: Restart PHP-FPM
+      ansible.builtin.service:
+        name: "php{{ php_version }}-fpm"
+        state: restarted
